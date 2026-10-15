@@ -23,6 +23,7 @@ mod interop;
 mod lean_export;
 mod ltoir;
 mod materialize;
+mod module_snapshots;
 mod passthrough;
 mod pipeline_debug;
 mod scaffold;

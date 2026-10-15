@@ -267,6 +267,12 @@ fn create_device_global(
     } else {
         llvm::GlobalOp::new(ctx, name.clone(), llvm_global_type)
     };
+    if crate::context::shared_global_namespace(ctx).is_some() && spec.immutable {
+        global_op.set_attr_llvm_global_linkage(
+            ctx,
+            llvm_export::attributes::LinkageAttr::WeakODRLinkage,
+        );
+    }
     global_op.set_address_space(ctx, spec.addr_space);
     global_op.set_source_global_key(ctx, spec.key);
     if spec.addr_space == llvm_export::types::address_space::CONSTANT {

@@ -250,7 +250,12 @@ fn create_shared_global(
         None => {
             let counter = *next_shared_mem_index;
             *next_shared_mem_index += 1;
-            counter_named_global(ctx, "__shared_mem", counter)
+            // Independently linked units of one crate share the crate's
+            // disambiguator, so their counters would collide after LTO.
+            match crate::context::shared_global_namespace(ctx) {
+                Some(namespace) => format!("__shared_mem_{namespace}_{counter}"),
+                None => counter_named_global(ctx, "__shared_mem", counter),
+            }
         }
     };
     let name: pliron::identifier::Identifier = name.try_into().unwrap();
@@ -261,6 +266,12 @@ fn create_shared_global(
         llvm::GlobalOp::new(ctx, name.clone(), array_type.into())
     };
     global_op.set_address_space(ctx, llvm_export::types::address_space::SHARED);
+    if crate::context::shared_global_namespace(ctx).is_some() && spec.alloc_key.is_some() {
+        global_op.set_attr_llvm_global_linkage(
+            ctx,
+            llvm_export::attributes::LinkageAttr::WeakODRLinkage,
+        );
+    }
     if let Some(source_name) = spec.source_name {
         use llvm_export::ops::GlobalOpExt;
         global_op.set_shared_source_name(ctx, source_name);
