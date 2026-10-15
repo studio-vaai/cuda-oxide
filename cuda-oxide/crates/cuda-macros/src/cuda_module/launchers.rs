@@ -6,7 +6,7 @@
 //! Generated host-side launch method families for `#[cuda_module]`
 //! kernels: sync, prepared, async, and owned-async.
 
-use crate::common::{cuda_module_async_lifetime, internal_ident};
+use crate::common::{cuda_module_async_lifetime, deduplicate_where_predicates, internal_ident};
 use crate::cuda_module::contract::{
     DynamicSharedContract, RequiresLenAccess, generate_requires_checks,
 };
@@ -384,16 +384,11 @@ fn generate_cuda_module_legacy_launch_method(kernel: &CudaModuleKernel) -> Token
         let host_ty = &param.sync_host_ty;
         quote! { #name: #host_ty }
     });
-    let arg_marshalling = kernel
-        .params
-        .iter()
-        .enumerate()
-        .map(|(index, param)| cuda_module_arg_marshalling(index, param));
+    let arg_marshalling = cuda_module_arguments(kernel);
     let function_binding = cuda_module_function_binding(kernel);
     let launch_call = cuda_module_launch_call(kernel);
     let stream = internal_ident("__cuda_oxide_stream");
     let config = internal_ident("__cuda_oxide_config");
-    let args = internal_ident("__cuda_oxide_args");
 
     quote! {
         #(#cfg_attrs)*
@@ -413,8 +408,7 @@ fn generate_cuda_module_legacy_launch_method(kernel: &CudaModuleKernel) -> Token
         #where_clause
         {
             #function_binding
-            let mut #args: ::std::vec::Vec<*mut ::std::ffi::c_void> = ::std::vec::Vec::new();
-            #(#arg_marshalling)*
+            #arg_marshalling
             #launch_call
         }
     }
@@ -441,16 +435,8 @@ fn generate_cuda_module_prepared_launch_method(kernel: &CudaModuleKernel) -> Tok
             quote! { #name: #host_ty }
         })
         .collect();
-    let prepared_arg_marshalling = kernel
-        .params
-        .iter()
-        .enumerate()
-        .map(|(index, param)| cuda_module_arg_marshalling(index, param));
-    let unchecked_arg_marshalling = kernel
-        .params
-        .iter()
-        .enumerate()
-        .map(|(index, param)| cuda_module_arg_marshalling(index, param));
+    let prepared_arg_marshalling = cuda_module_arguments(kernel);
+    let unchecked_arg_marshalling = cuda_module_arguments(kernel);
     let unchecked_function_binding = cuda_module_function_binding(kernel);
     let launch_call = cuda_module_launch_call(kernel);
     let unchecked_launch_call = cuda_module_launch_call(kernel);
@@ -460,7 +446,6 @@ fn generate_cuda_module_prepared_launch_method(kernel: &CudaModuleKernel) -> Tok
         generate_requires_checks(kernel, RequiresLenAccess::SyncBuffer, &prepared);
     let function = internal_ident("__cuda_oxide_function");
     let config = internal_ident("__cuda_oxide_config");
-    let args = internal_ident("__cuda_oxide_args");
 
     quote! {
         #(#cfg_attrs)*
@@ -479,8 +464,7 @@ fn generate_cuda_module_prepared_launch_method(kernel: &CudaModuleKernel) -> Tok
             #requires_checks
             let #function = #prepared.function();
             let #config = #prepared.__raw_config();
-            let mut #args: ::std::vec::Vec<*mut ::std::ffi::c_void> = ::std::vec::Vec::new();
-            #(#prepared_arg_marshalling)*
+            #prepared_arg_marshalling
             (#launch_call).map_err(::cuda_core::LaunchContractError::from)
         }
 
@@ -500,8 +484,7 @@ fn generate_cuda_module_prepared_launch_method(kernel: &CudaModuleKernel) -> Tok
         #where_clause
         {
             #unchecked_function_binding
-            let mut #args: ::std::vec::Vec<*mut ::std::ffi::c_void> = ::std::vec::Vec::new();
-            #(#unchecked_arg_marshalling)*
+            #unchecked_arg_marshalling
             #unchecked_launch_call
         }
     }
@@ -994,6 +977,7 @@ fn cuda_module_launch_generics(kernel: &CudaModuleKernel) -> syn::Generics {
                 .push(syn::parse_quote! { #host_ty: ::cuda_host::KernelScalar });
         }
     }
+    deduplicate_where_predicates(&mut generics);
     generics
 }
 
@@ -1025,6 +1009,7 @@ fn cuda_module_owned_async_launch_generics(
                 .push(syn::parse_quote! { #host_ty: ::cuda_host::KernelScalar + 'static });
         }
     }
+    deduplicate_where_predicates(&mut generics);
     generics
 }
 
@@ -1044,6 +1029,7 @@ fn cuda_module_async_launch_generics(kernel: &CudaModuleKernel) -> syn::Generics
                 .push(syn::parse_quote! { #host_ty: ::cuda_host::KernelScalar + #async_lifetime });
         }
     }
+    deduplicate_where_predicates(&mut generics);
     generics
 }
 
@@ -1093,58 +1079,39 @@ fn cuda_module_owned_resources_ty(
     }
 }
 
-fn cuda_module_arg_marshalling(index: usize, param: &CudaModuleParam) -> TokenStream2 {
-    let name = &param.name;
-    let args = internal_ident("__cuda_oxide_args");
-    let value_name = internal_ident(&format!("__cuda_oxide_arg_{index}"));
-    match param.marshal {
-        CudaModuleParamMarshal::Scalar => {
-            quote! {
-                let mut #value_name = #name;
-                ::cuda_host::push_kernel_scalar(&mut #args, &mut #value_name);
+fn cuda_module_arguments(kernel: &CudaModuleKernel) -> TokenStream2 {
+    let storage = internal_ident("__cuda_oxide_argument_storage");
+    let mut fields: Vec<_> = kernel
+        .params
+        .iter()
+        .map(|param| {
+            let name = &param.name;
+            match param.marshal {
+                CudaModuleParamMarshal::Scalar => quote!(::cuda_host::Scalar(#name)),
+                CudaModuleParamMarshal::ReadOnlyDeviceBuffer { .. } => {
+                    quote!(::cuda_host::read_only_device_buffer_arg(#name))
+                }
+                CudaModuleParamMarshal::WritableDeviceBuffer { .. } => {
+                    quote!(::cuda_host::writable_device_buffer_arg(#name))
+                }
+                CudaModuleParamMarshal::RowWidthDeviceBuffer { .. } => {
+                    quote!(::cuda_host::row_width_device_buffer_arg(#name))
+                }
             }
-        }
-        CudaModuleParamMarshal::ReadOnlyDeviceBuffer { .. } => {
-            let ptr_name = internal_ident(&format!("__cuda_oxide_arg_{index}_ptr"));
-            let len_name = internal_ident(&format!("__cuda_oxide_arg_{index}_len"));
-            quote! {
-                let (mut #ptr_name, mut #len_name) =
-                    ::cuda_host::read_only_device_buffer_arg(#name);
-                ::cuda_host::push_kernel_device_slice(
-                    &mut #args,
-                    &mut #ptr_name,
-                    &mut #len_name,
-                );
-            }
-        }
-        CudaModuleParamMarshal::WritableDeviceBuffer { .. } => {
-            let ptr_name = internal_ident(&format!("__cuda_oxide_arg_{index}_ptr"));
-            let len_name = internal_ident(&format!("__cuda_oxide_arg_{index}_len"));
-            quote! {
-                let (mut #ptr_name, mut #len_name) =
-                    ::cuda_host::writable_device_buffer_arg(#name);
-                ::cuda_host::push_kernel_device_slice(
-                    &mut #args,
-                    &mut #ptr_name,
-                    &mut #len_name,
-                );
-            }
-        }
-        CudaModuleParamMarshal::RowWidthDeviceBuffer { .. } => {
-            let ptr_name = internal_ident(&format!("__cuda_oxide_arg_{index}_ptr"));
-            let len_name = internal_ident(&format!("__cuda_oxide_arg_{index}_len"));
-            let width_name = internal_ident(&format!("__cuda_oxide_arg_{index}_row_width"));
-            quote! {
-                let (mut #ptr_name, mut #len_name, mut #width_name) =
-                    ::cuda_host::row_width_device_buffer_arg(#name);
-                ::cuda_host::push_kernel_row_width_device_slice(
-                    &mut #args,
-                    &mut #ptr_name,
-                    &mut #len_name,
-                    &mut #width_name,
-                );
-            }
-        }
+        })
+        .collect();
+    // Group large signatures rather than emitting an unbounded family of tuple
+    // impls or falling back to repeated per-field pointer bookkeeping.
+    while fields.len() > 32 {
+        fields = fields
+            .chunks(32)
+            .map(|chunk| {
+                quote! { ::cuda_host::KernelArgumentGroup((#(#chunk,)*)) }
+            })
+            .collect();
+    }
+    quote! {
+        let #storage = (#(#fields,)*);
     }
 }
 
@@ -1258,176 +1225,30 @@ fn cuda_module_launch_call(kernel: &CudaModuleKernel) -> TokenStream2 {
     let function = internal_ident("__cuda_oxide_function");
     let stream = internal_ident("__cuda_oxide_stream");
     let config = internal_ident("__cuda_oxide_config");
-    let args = internal_ident("__cuda_oxide_args");
-    let cluster_dim = kernel.cluster_dim.map(|(x, y, z)| quote! { (#x, #y, #z) });
+    let storage = internal_ident("__cuda_oxide_argument_storage");
     if kernel.programmatic_dependent_launch {
-        let pdl_attrs = match (kernel.cluster_dim, kernel.cooperative) {
-            (None, false) => {
-                return quote! {
-                    {
-                        #stream.context().bind_to_thread()?;
-                        unsafe {
-                            ::cuda_core::launch_kernel_pdl(
-                                #function.cu_function(),
-                                #config.grid_dim,
-                                #config.block_dim,
-                                #config.shared_mem_bytes,
-                                #stream.cu_stream(),
-                                &mut #args,
-                            )
-                        }
-                    }
-                };
-            }
-            (Some((cx, cy, cz)), false) => quote! {
-                let mut __cuda_oxide_attrs: [::cuda_core::sys::CUlaunchAttribute_st; 2] =
-                    ::core::mem::zeroed();
-                let __c_base = (&mut __cuda_oxide_attrs[0]
-                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
-                    .cast::<u8>();
-                __c_base.cast::<u32>().write_unaligned(
-                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
-                );
-                let __dim_ptr = __c_base.add(8).cast::<u32>();
-                __dim_ptr.write_unaligned(#cx);
-                __dim_ptr.add(1).write_unaligned(#cy);
-                __dim_ptr.add(2).write_unaligned(#cz);
-                let __p_base = (&mut __cuda_oxide_attrs[1]
-                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
-                    .cast::<u8>();
-                __p_base.cast::<u32>().write_unaligned(
-                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-                );
-                __p_base.add(8).cast::<i32>().write_unaligned(1);
-                let __num_attrs: u32 = 2;
-            },
-            (None, true) => quote! {
-                let mut __cuda_oxide_attrs: [::cuda_core::sys::CUlaunchAttribute_st; 2] =
-                    ::core::mem::zeroed();
-                let __coop_base = (&mut __cuda_oxide_attrs[0]
-                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
-                    .cast::<u8>();
-                __coop_base.cast::<u32>().write_unaligned(
-                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
-                );
-                __coop_base.add(8).cast::<i32>().write_unaligned(1);
-                let __p_base = (&mut __cuda_oxide_attrs[1]
-                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
-                    .cast::<u8>();
-                __p_base.cast::<u32>().write_unaligned(
-                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-                );
-                __p_base.add(8).cast::<i32>().write_unaligned(1);
-                let __num_attrs: u32 = 2;
-            },
-            (Some((cx, cy, cz)), true) => quote! {
-                let mut __cuda_oxide_attrs: [::cuda_core::sys::CUlaunchAttribute_st; 3] =
-                    ::core::mem::zeroed();
-                let __c_base = (&mut __cuda_oxide_attrs[0]
-                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
-                    .cast::<u8>();
-                __c_base.cast::<u32>().write_unaligned(
-                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_CLUSTER_DIMENSION,
-                );
-                let __dim_ptr = __c_base.add(8).cast::<u32>();
-                __dim_ptr.write_unaligned(#cx);
-                __dim_ptr.add(1).write_unaligned(#cy);
-                __dim_ptr.add(2).write_unaligned(#cz);
-                let __coop_base = (&mut __cuda_oxide_attrs[1]
-                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
-                    .cast::<u8>();
-                __coop_base.cast::<u32>().write_unaligned(
-                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_COOPERATIVE,
-                );
-                __coop_base.add(8).cast::<i32>().write_unaligned(1);
-                let __p_base = (&mut __cuda_oxide_attrs[2]
-                    as *mut ::cuda_core::sys::CUlaunchAttribute_st)
-                    .cast::<u8>();
-                __p_base.cast::<u32>().write_unaligned(
-                    ::cuda_core::sys::CUlaunchAttributeID_enum_CU_LAUNCH_ATTRIBUTE_PROGRAMMATIC_STREAM_SERIALIZATION,
-                );
-                __p_base.add(8).cast::<i32>().write_unaligned(1);
-                let __num_attrs: u32 = 3;
-            },
+        let cluster = match kernel.cluster_dim {
+            Some((x, y, z)) => quote!(::core::option::Option::Some((#x, #y, #z))),
+            None => quote!(::core::option::Option::None),
         };
+        let cooperative = kernel.cooperative;
         return quote! {
-            {
-                #stream.context().bind_to_thread()?;
-                unsafe {
-                    #pdl_attrs
-                    let __launch_cfg = ::cuda_core::sys::CUlaunchConfig_st {
-                        gridDimX: #config.grid_dim.0,
-                        gridDimY: #config.grid_dim.1,
-                        gridDimZ: #config.grid_dim.2,
-                        blockDimX: #config.block_dim.0,
-                        blockDimY: #config.block_dim.1,
-                        blockDimZ: #config.block_dim.2,
-                        sharedMemBytes: #config.shared_mem_bytes,
-                        hStream: #stream.cu_stream(),
-                        attrs: __cuda_oxide_attrs.as_mut_ptr(),
-                        numAttrs: __num_attrs,
-                    };
-                    ::cuda_core::IntoResult::result(::cuda_core::sys::cuLaunchKernelEx(
-                        &__launch_cfg,
-                        #function.cu_function(),
-                        #args.as_mut_ptr(),
-                        ::core::ptr::null_mut(),
-                    ))
-                }
+            unsafe {
+                ::cuda_host::__launch_kernel_pdl_on_stream(
+                    #function, #config, #stream, #cluster, #cooperative, #storage,
+                )
             }
         };
     }
-    match (cluster_dim, kernel.cooperative) {
-        (Some(cluster_dim), true) => quote! {
-            unsafe {
-                ::cuda_core::launch_kernel_ex_cooperative_on_stream(
-                    #function,
-                    #config.grid_dim,
-                    #config.block_dim,
-                    #config.shared_mem_bytes,
-                    #cluster_dim,
-                    #stream,
-                    &mut #args,
-                )
-            }
-        },
-        (Some(cluster_dim), false) => quote! {
-            unsafe {
-                ::cuda_core::launch_kernel_ex_on_stream(
-                    #function,
-                    #config.grid_dim,
-                    #config.block_dim,
-                    #config.shared_mem_bytes,
-                    #cluster_dim,
-                    #stream,
-                    &mut #args,
-                )
-            }
-        },
-        (None, true) => quote! {
-            unsafe {
-                ::cuda_core::launch_kernel_cooperative_on_stream(
-                    #function,
-                    #config.grid_dim,
-                    #config.block_dim,
-                    #config.shared_mem_bytes,
-                    #stream,
-                    &mut #args,
-                )
-            }
-        },
-        (None, false) => quote! {
-            unsafe {
-                ::cuda_core::launch_kernel_on_stream(
-                    #function,
-                    #config.grid_dim,
-                    #config.block_dim,
-                    #config.shared_mem_bytes,
-                    #stream,
-                    &mut #args,
-                )
-            }
-        },
+    let cluster = kernel.cluster_dim.map(|(x, y, z)| quote! { (#x, #y, #z), });
+    let submit = match (kernel.cluster_dim.is_some(), kernel.cooperative) {
+        (true, true) => quote!(::cuda_host::__launch_kernel_ex_cooperative_on_stream),
+        (true, false) => quote!(::cuda_host::__launch_kernel_ex_on_stream),
+        (false, true) => quote!(::cuda_host::__launch_kernel_cooperative_on_stream),
+        (false, false) => quote!(::cuda_host::__launch_kernel_on_stream),
+    };
+    quote! {
+        unsafe { #submit(#function, #config, #stream, #cluster #storage) }
     }
 }
 
