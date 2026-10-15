@@ -193,6 +193,7 @@ dependencies = [
 name = "cuda-artifact-finalizer"
 version = "0.5.0"
 dependencies = [
+ "libloading",
  "libnvvm-sys",
  "nvjitlink-sys",
  "ptx-parse",
