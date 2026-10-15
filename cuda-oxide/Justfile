@@ -34,7 +34,8 @@ fmt-check:
 # on locally.
 # Run clippy with warnings as errors (SIMT + codegen workspaces)
 clippy:
-    cargo clippy --workspace --all-targets -- -D warnings
+    # Complete device bodies, as CI checks them (host stubs leave kernel-only imports unused).
+    CUDA_OXIDE_HOST_KERNEL_STUBS=0 cargo clippy --workspace --all-targets -- -D warnings
     # Its own [workspace], so `--workspace` above stops at that boundary.
     cd crates/rustc-codegen-cuda && cargo clippy --all-targets -- -D warnings
 

@@ -317,9 +317,17 @@ pub(crate) fn expand_device_function(
             call
         };
         // Non-generic device function: simple case.
+        // The device backend consumes the source inline hint, but rustc's host
+        // backend ignores it after we give this function an exported identity.
+        let inline_lint = input
+            .attrs
+            .iter()
+            .any(|attr| attr.path().is_ident("inline"))
+            .then(|| quote! { #[allow(unused_attributes)] });
         Ok(quote! {
             #[allow(non_snake_case)]
             #[unsafe(no_mangle)]
+            #inline_lint
             #input
 
             /// Wrapper for the device function with the original name.

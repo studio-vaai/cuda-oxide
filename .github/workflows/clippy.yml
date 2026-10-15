@@ -43,6 +43,10 @@ jobs:
       # recipe locally.
       - name: Run clippy (workspace crates)
         working-directory: cuda-oxide
+        env:
+          # Check complete device bodies: CPU stubs leave imports that only
+          # kernel bodies use (cute-rs's global_store_compile) unused.
+          CUDA_OXIDE_HOST_KERNEL_STUBS: "0"
         run: cargo clippy --workspace --all-targets -- -D warnings
 
       # `rustc-codegen-cuda`, the standard and CuTe examples, and CuTe models have
@@ -69,6 +73,8 @@ jobs:
 
       - name: Run clippy (standard and CuTe examples and models)
         env:
+          # Check complete device bodies, including helper calls omitted by CPU stubs.
+          CUDA_OXIDE_HOST_KERNEL_STUBS: "0"
           CARGO_TARGET_DIR: ${{ runner.temp }}/clippy-shared-target
           RUSTC_BOOTSTRAP: "1"
         run: |
