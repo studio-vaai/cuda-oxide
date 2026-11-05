@@ -1,6 +1,8 @@
 error[E0080]: evaluation panicked: assertion failed: STAGES > 0
  --> src/pipeline/sm100.rs
   |
+  | impl<const STAGES: u32, Full: WaitPolicy, Empty: WaitPolicy> TwoCtaRing<STAGES, Full, Empty> {
+  |     /// Reject zero-stage rings before modulo or storage-size calculations.
   |     const VALID: () = assert!(STAGES > 0);
   |                       ^^^^^^^^^^^^^^^^^^^ evaluation of `cute_rs::pipeline::sm100::TwoCtaRing::<0, cute_rs::pipeline::sm100::AsyncCompletion>::VALID` failed here
 

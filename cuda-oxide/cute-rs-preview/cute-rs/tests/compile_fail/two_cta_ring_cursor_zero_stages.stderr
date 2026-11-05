@@ -1,6 +1,8 @@
 error[E0080]: evaluation panicked: assertion failed: STAGES > 0
  --> src/pipeline/sm100.rs
   |
+  | impl<const STAGES: u32, Role: CursorRole> RingCursor<STAGES, Role> {
+  |     /// Reject zero-stage cursors before any slot arithmetic.
   |     const VALID: () = assert!(STAGES > 0);
   |                       ^^^^^^^^^^^^^^^^^^^ evaluation of `cute_rs::pipeline::sm100::RingCursor::<0, cute_rs::Producer>::VALID` failed here
 
