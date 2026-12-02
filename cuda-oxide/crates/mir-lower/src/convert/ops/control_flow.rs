@@ -236,31 +236,26 @@ pub(crate) fn convert_assert(
     let success_block =
         rewriter.split_block(ctx, block, OpInsertionPoint::AfterOperation(op), None);
 
-    // Reuse an existing abort block when two assertions share the exact same
-    // source position (for example, unrolled copies of one bounds check). In
-    // NVPTX, `@llvm.trap` is marked `convergent`, which stops LLVM's
-    // `SimplifyCFG` from merging duplicate trap blocks and combining adjacent
-    // bounds checks. Preserving distinct blocks per source position keeps
-    // `--lineinfo` and `--device-debug` locations exact.
-    let loc = op.deref(ctx).loc().clone();
-    let abort_block = find_matching_abort_block(ctx, region, &loc).unwrap_or_else(|| {
-        let abort_block = BasicBlock::new(ctx, None, vec![]);
-        abort_block.insert_at_back(region, ctx);
+    // Every assertion gets its own abort block, unrolled copies of one bounds
+    // check included. One block shared across those copies gives the trap a
+    // predecessor in every unrolled iteration, and ptxas then allocates the
+    // surrounding loop far worse: a contact-energy kernel at 128 registers went
+    // from 24 to 288 bytes of stack. Each block keeps its assertion's location,
+    // so `--lineinfo` and `--device-debug` stay exact.
+    let abort_block = BasicBlock::new(ctx, None, vec![]);
+    abort_block.insert_at_back(region, ctx);
 
-        let void_ty = llvm_export::types::VoidType::get(ctx);
-        let trap_func_ty = llvm_export::types::FuncType::get(ctx, void_ty.into(), vec![], false);
-        crate::helpers::ensure_intrinsic_declared(ctx, abort_block, "llvm_trap", trap_func_ty)
-            .expect("declare llvm_trap intrinsic");
-        let trap_sym: pliron::identifier::Identifier = "llvm_trap".try_into().unwrap();
-        let trap_call =
-            llvm::CallOp::new(ctx, CallOpCallable::Direct(trap_sym), trap_func_ty, vec![]);
-        crate::convert::preserve_location(ctx, op, trap_call.get_operation())
-            .insert_at_back(abort_block, ctx);
+    let void_ty = llvm_export::types::VoidType::get(ctx);
+    let trap_func_ty = llvm_export::types::FuncType::get(ctx, void_ty.into(), vec![], false);
+    crate::helpers::ensure_intrinsic_declared(ctx, abort_block, "llvm_trap", trap_func_ty)
+        .map_err(|e| pliron::input_error_noloc!("{}", e))?;
+    let trap_sym: pliron::identifier::Identifier = "llvm_trap".try_into().unwrap();
+    let trap_call = llvm::CallOp::new(ctx, CallOpCallable::Direct(trap_sym), trap_func_ty, vec![]);
+    crate::convert::preserve_location(ctx, op, trap_call.get_operation())
+        .insert_at_back(abort_block, ctx);
 
-        let unreachable = llvm::UnreachableOp::new(ctx).get_operation();
-        crate::convert::preserve_location(ctx, op, unreachable).insert_at_back(abort_block, ctx);
-        abort_block
-    });
+    let unreachable = llvm::UnreachableOp::new(ctx).get_operation();
+    crate::convert::preserve_location(ctx, op, unreachable).insert_at_back(abort_block, ctx);
 
     let llvm_br = llvm::CondBrOp::new(ctx, cond, success_block, vec![], abort_block, vec![]);
     crate::convert::preserve_location(ctx, op, llvm_br.get_operation());
@@ -268,44 +263,6 @@ pub(crate) fn convert_assert(
     rewriter.erase_operation(ctx, op);
 
     Ok(())
-}
-
-/// Find an existing zero-argument `llvm_trap` + `llvm.unreachable` abort block
-/// in `region` at the exact same source-file `loc`.
-fn find_matching_abort_block(
-    ctx: &Context,
-    region: Ptr<pliron::region::Region>,
-    loc: &pliron::location::Location,
-) -> Option<Ptr<BasicBlock>> {
-    use pliron::builtin::op_interfaces::CallOpInterface;
-    use pliron::linked_list::ContainsLinkedList;
-
-    if !matches!(loc, pliron::location::Location::SrcPos { .. }) {
-        return None;
-    }
-    let trap_sym: pliron::identifier::Identifier = "llvm_trap".try_into().ok()?;
-    for candidate in region.deref(ctx).iter(ctx) {
-        if candidate.deref(ctx).arguments().next().is_some() {
-            continue;
-        }
-        let ops: Vec<_> = candidate.deref(ctx).iter(ctx).take(3).collect();
-        let [first, second] = ops.as_slice() else {
-            continue;
-        };
-        if Operation::get_op::<llvm::UnreachableOp>(*second, ctx).is_none()
-            || *first.deref(ctx).loc() != *loc
-            || *second.deref(ctx).loc() != *loc
-        {
-            continue;
-        }
-        let Some(call) = Operation::get_op::<llvm::CallOp>(*first, ctx) else {
-            continue;
-        };
-        if matches!(call.callee(ctx), CallOpCallable::Direct(sym) if sym == trap_sym) {
-            return Some(candidate);
-        }
-    }
-    None
 }
 
 /// Convert `mir.goto` to `llvm.br`.
@@ -1267,7 +1224,7 @@ mod tests {
     }
 
     #[test]
-    fn cloned_asserts_at_same_src_pos_share_one_abort_block_while_distinct_locs_stay_separate() {
+    fn cloned_asserts_at_same_src_pos_keep_one_abort_block_each() {
         let mut ctx = make_ctx();
         let i1_ty: TypeHandle = IntegerType::get(&ctx, 1, Signedness::Signless).into();
         let (module_ptr, entry) = build_kernel(&mut ctx, vec![i1_ty, i1_ty, i1_ty], vec![]);
@@ -1308,8 +1265,8 @@ mod tests {
         assert_eq!(count_ops::<llvm::CondBrOp>(&ctx, &blocks), 3);
         assert_eq!(
             count_ops::<llvm::UnreachableOp>(&ctx, &blocks),
-            2,
-            "two assertions at loc_a must share one abort block while loc_b keeps its own"
+            3,
+            "every assertion keeps its own abort block, even two at the same location"
         );
     }
 }
